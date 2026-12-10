@@ -9,8 +9,10 @@
   .DESCRIPTION
     For each Azure Front Door Standard/Premium profile in scope the script:
       1) Reads endpoints, custom domains, routes, origin groups and origins through the ARM REST API.
-      2) Resolves every custom domain and endpoint hostname against a public DNS-over-HTTPS resolver (Cloudflare or
-         Google), so results reflect public DNS and ignore local hosts files, split-brain DNS and Private DNS zones.
+      2) Resolves every custom domain and endpoint hostname against a public resolver (Google by default) using
+         DNS-over-HTTPS, so results reflect public DNS and ignore local hosts files, split-brain DNS and Private DNS
+         zones. If DoH is blocked, it falls back to classic DNS against the same provider (Resolve-DnsName on
+         Windows, dig elsewhere).
       3) Classifies each custom domain as pointed at Front Door when:
            - its CNAME chain contains the AFD endpoint hostname its route is bound to (Yes),
            - its CNAME chain contains a different *.azurefd.net hostname (Yes - other endpoint),
@@ -21,21 +23,32 @@
       5) Opens a TCP connection to each public origin IP on the port(s) Front Door forwards to, derived from the
          forwarding protocol of the routes that use the origin group (HttpsOnly -> httpsPort, HttpOnly -> httpPort,
          MatchRequest -> the ports matching the route's accepted protocols).
-      6) Optionally (-HttpProbe) sends an HTTP(S) request directly to the origin and records the status code, which
-         separates "port open but locked to Front Door" (e.g. 403 from App Service access restrictions or an
-         X-Azure-FDID check) from "serves content without Front Door" (2xx/3xx).
+      6) Sends a raw HTTP(S) GET directly to the origin IP (SNI and Host set to the origin host header, as Front
+         Door does) and records the status line, Server header and certificate issuer. This separates "port open
+         but locked to Front Door" (e.g. 403 from App Service access restrictions or an X-Azure-FDID check) from
+         "serves content without Front Door" (2xx/3xx).
 
-    Results are written to the console, returned as an object with Domains and Origins properties, and optionally
-    exported to CSV.
+    Networks with TLS decryption
+      The script assumes it may be running behind a firewall or proxy that decrypts TLS, and runs three controls
+      before testing origins:
+        - Direct egress: TCP to 8.8.8.8:443 must succeed, or every origin would falsely show as unreachable.
+        - TLS inspection: the certificate presented for dns.google is checked. If it is not issued by Google Trust
+          Services, the presented issuer is recorded and any origin probe that returns the same issuer is marked
+          as inspected.
+        - TCP spoofing: for every port tested, a connection to 192.0.2.1 (TEST-NET-1, never routed) is attempted.
+          If it succeeds, the network is completing TCP handshakes on behalf of remote hosts on that port, so TCP
+          results on that port are discarded and the HTTP probe decides the result.
+      Under inspection, a 2xx/3xx still means the origin served content to this network. A 4xx may be a proxy
+      block page and a 502/503/504 usually means the proxy could not reach the origin; both are annotated.
 
-    Reachability is tested from the machine running the script. Run it from a host with plain internet egress.
-    From a corporate network, egress firewalls can make open origins look closed, and origins that allowlist your
-    office egress IPs will look open even when they are closed to everyone else.
+    Reachability is tested from the machine running the script. Origins that allowlist this network's egress IPs
+    will look open even when they are closed to everyone else. For an authoritative answer, run it from a host
+    outside the corporate network.
 
   .NOTES
     Name: Test-AFDExposure.ps1
     DateCreated: 2026-12-09
-    Author: Andy Giesen (agiesen@compunet.biz)
+    Author: Andy Giesen
 
     Prerequisites: PowerShell 7+, Install-Module Az.Accounts
     Scope: Azure Front Door Standard/Premium (Microsoft.Cdn). Front Door (classic) is not covered.
@@ -50,13 +63,14 @@
     Limits the query to this profile name. Requires ResourceGroupName.
 
   .PARAMETER DnsResolver
-    Public DNS-over-HTTPS resolver to use: Cloudflare (default) or Google.
+    Public resolver to use: Google (default, dns.google / 8.8.8.8) or Cloudflare (cloudflare-dns.com / 1.1.1.1).
 
   .PARAMETER TimeoutMs
-    TCP connect timeout per IP and port, in milliseconds. Default 3000.
+    TCP connect timeout per IP and port, in milliseconds. HTTP reads use twice this. Default 3000.
 
-  .PARAMETER HttpProbe
-    Also send an HTTP(S) GET directly to each reachable origin and record the status code.
+  .PARAMETER SkipHttpProbe
+    Do not send HTTP requests to origins. TCP results on ports where the network spoofs handshakes are then
+    reported as Unknown.
 
   .PARAMETER IncludeIPv6
     Also test AAAA records for origin reachability. Off by default because many hosts have no IPv6 egress, which
@@ -69,7 +83,7 @@
     .\Test-AFDExposure.ps1 -SubscriptionId 00000000-0000-0000-0000-000000000000 -ResourceGroupName rg-edge -ProfileName afd-prod
 
   .EXAMPLE
-    .\Test-AFDExposure.ps1 -HttpProbe -OutputDirectory C:\Temp\AFD
+    .\Test-AFDExposure.ps1 -OutputDirectory C:\Temp\AFD
 
     Audits every Front Door Standard/Premium profile in the current subscription and exports CSVs.
 #>
@@ -82,11 +96,11 @@ param (
     [string]$SubscriptionId,
     [string]$ResourceGroupName,
     [string]$ProfileName,
-    [ValidateSet('Cloudflare', 'Google')]
-    [string]$DnsResolver = 'Cloudflare',
+    [ValidateSet('Google', 'Cloudflare')]
+    [string]$DnsResolver = 'Google',
     [ValidateRange(250, 60000)]
     [int]$TimeoutMs = 3000,
-    [switch]$HttpProbe,
+    [switch]$SkipHttpProbe,
     [switch]$IncludeIPv6,
     [string]$OutputDirectory
 )
@@ -99,6 +113,11 @@ if ($ProfileName -and -not $ResourceGroupName) {
 }
 
 #region Helpers
+
+$script:DnsCache = @{}
+$script:DohFailed = $false
+$script:TlsInterceptIssuer = $null
+$script:SpoofedPorts = @{}
 
 function Invoke-ArmGet {
     # GET an ARM collection path and follow nextLink. Returns the 'value' items.
@@ -123,31 +142,31 @@ function Get-ResourceGroupFromId {
     if ($Id -match '/resourceGroups/([^/]+)/') { return $Matches[1] }
 }
 
-$DnsCache = @{}
-function Resolve-PublicDns {
-    # Resolves A and AAAA via DNS-over-HTTPS. Returns status, CNAME chain and addresses.
-    param ([Parameter(Mandatory)][string]$Name)
+function New-DnsResult {
+    param ($Name, $Status, $CNAMEs, $IPv4, $IPv6, $ErrorText, $Source)
 
-    $key = $Name.ToLowerInvariant().TrimEnd('.')
-    if ($DnsCache.ContainsKey($key)) { return $DnsCache[$key] }
+    if ($Status -eq 'NOERROR' -and -not $IPv4 -and -not $IPv6) { $Status = 'NODATA' }
+    [PSCustomObject]@{
+        Name   = $Name
+        Status = $Status
+        CNAMEs = @($CNAMEs | Select-Object -Unique)
+        IPv4   = @($IPv4 | Select-Object -Unique)
+        IPv6   = @($IPv6 | Select-Object -Unique)
+        Error  = $ErrorText
+        Source = $Source
+    }
+}
+
+function Resolve-DohDns {
+    # DNS-over-HTTPS (JSON API). Throws on transport failure so the caller can fall back.
+    param ([string]$Name)
 
     $endpoint = if ($DnsResolver -eq 'Google') { 'https://dns.google/resolve' } else { 'https://cloudflare-dns.com/dns-query' }
-    $cnames = [System.Collections.Generic.List[string]]::new()
-    $ipv4 = [System.Collections.Generic.List[string]]::new()
-    $ipv6 = [System.Collections.Generic.List[string]]::new()
-    $status = 'NOERROR'
-    $errorText = $null
+    $cnames = @(); $ipv4 = @(); $ipv6 = @(); $status = 'NOERROR'
 
     foreach ($type in 'A', 'AAAA') {
-        try {
-            $uri = "$($endpoint)?name=$([uri]::EscapeDataString($key))&type=$type"
-            $r = Invoke-RestMethod -Uri $uri -Headers @{ accept = 'application/dns-json' } -TimeoutSec 10
-        }
-        catch {
-            $status = 'ERROR'
-            $errorText = $_.Exception.Message
-            continue
-        }
+        $uri = "$($endpoint)?name=$([uri]::EscapeDataString($Name))&type=$type"
+        $r = Invoke-RestMethod -Uri $uri -Headers @{ accept = 'application/dns-json' } -TimeoutSec 10
 
         switch ($r.Status) {
             0 { }
@@ -155,29 +174,90 @@ function Resolve-PublicDns {
             2 { if ($status -eq 'NOERROR') { $status = 'SERVFAIL' } }
             default { if ($status -eq 'NOERROR') { $status = "RCODE$($r.Status)" } }
         }
-
         foreach ($ans in @($r.Answer)) {
             if (-not $ans) { continue }
             $data = "$($ans.data)".TrimEnd('.')
             switch ($ans.type) {
-                5 { if (-not $cnames.Contains($data.ToLowerInvariant())) { $cnames.Add($data.ToLowerInvariant()) } }
-                1 { if (-not $ipv4.Contains($data)) { $ipv4.Add($data) } }
-                28 { if (-not $ipv6.Contains($data)) { $ipv6.Add($data) } }
+                5 { $cnames += $data.ToLowerInvariant() }
+                1 { $ipv4 += $data }
+                28 { $ipv6 += $data }
             }
         }
     }
+    New-DnsResult $Name $status $cnames $ipv4 $ipv6 $null "DoH ($DnsResolver)"
+}
 
-    if ($status -eq 'NOERROR' -and $ipv4.Count -eq 0 -and $ipv6.Count -eq 0) { $status = 'NODATA' }
+function Resolve-ClassicDns {
+    # Port 53 straight to the public resolver, bypassing the local resolver.
+    param ([string]$Name)
 
-    $result = [PSCustomObject]@{
-        Name   = $key
-        Status = $status
-        CNAMEs = @($cnames)
-        IPv4   = @($ipv4)
-        IPv6   = @($ipv6)
-        Error  = $errorText
+    $server = if ($DnsResolver -eq 'Google') { '8.8.8.8' } else { '1.1.1.1' }
+    $cnames = @(); $ipv4 = @(); $ipv6 = @(); $status = 'NOERROR'; $err = $null
+
+    if (Get-Command Resolve-DnsName -ErrorAction SilentlyContinue) {
+        foreach ($type in 'A', 'AAAA') {
+            try {
+                $recs = Resolve-DnsName -Name $Name -Type $type -Server $server -DnsOnly -NoHostsFile -QuickTimeout -ErrorAction Stop
+            }
+            catch {
+                $code = $_.Exception.NativeErrorCode
+                if ($code -eq 9003) { $status = 'NXDOMAIN' }
+                elseif ($code -eq 9501) { }   # no records of this type
+                else { $status = 'ERROR'; $err = $_.Exception.Message }
+                continue
+            }
+            foreach ($rec in ($recs | Where-Object { "$($_.Section)" -eq 'Answer' })) {
+                switch ("$($rec.Type)") {
+                    'CNAME' { $cnames += "$($rec.NameHost)".TrimEnd('.').ToLowerInvariant() }
+                    'A' { $ipv4 += "$($rec.IPAddress)" }
+                    'AAAA' { $ipv6 += "$($rec.IPAddress)" }
+                }
+            }
+        }
+        return New-DnsResult $Name $status $cnames $ipv4 $ipv6 $err "DNS @$server"
     }
-    $DnsCache[$key] = $result
+
+    if (Get-Command dig -ErrorAction SilentlyContinue) {
+        foreach ($type in 'A', 'AAAA') {
+            $out = @(& dig "@$server" $Name $type +noall +answer +comments +time=3 +tries=1 2>&1)
+            if ($out -match 'status: NXDOMAIN') { $status = 'NXDOMAIN' }
+            elseif ($out -match 'status: SERVFAIL') { $status = 'SERVFAIL' }
+            elseif (-not ($out -match 'status: NOERROR')) { $status = 'ERROR'; $err = ($out -join ' ').Trim() }
+            foreach ($line in $out) {
+                if ($line -match '^\s*;' -or -not "$line".Trim()) { continue }
+                $f = "$line" -split '\s+'
+                if ($f.Count -lt 5) { continue }
+                switch ($f[3]) {
+                    'CNAME' { $cnames += $f[4].TrimEnd('.').ToLowerInvariant() }
+                    'A' { $ipv4 += $f[4] }
+                    'AAAA' { $ipv6 += $f[4] }
+                }
+            }
+        }
+        return New-DnsResult $Name $status $cnames $ipv4 $ipv6 $err "DNS @$server"
+    }
+
+    New-DnsResult $Name 'ERROR' @() @() @() 'DoH failed and neither Resolve-DnsName nor dig is available' 'none'
+}
+
+function Resolve-PublicDns {
+    param ([Parameter(Mandatory)][string]$Name)
+
+    $key = $Name.ToLowerInvariant().TrimEnd('.')
+    if ($script:DnsCache.ContainsKey($key)) { return $script:DnsCache[$key] }
+
+    $result = $null
+    if (-not $script:DohFailed) {
+        try { $result = Resolve-DohDns $key }
+        catch {
+            $script:DohFailed = $true
+            Write-Warning ("DNS-over-HTTPS to $DnsResolver failed ($($_.Exception.Message)). This is common where the " +
+                'firewall blocks encrypted DNS or the TLS inspection CA is not trusted by PowerShell. Falling back to classic DNS.')
+        }
+    }
+    if (-not $result) { $result = Resolve-ClassicDns $key }
+
+    $script:DnsCache[$key] = $result
     return $result
 }
 
@@ -218,41 +298,87 @@ function Test-TcpPort {
     finally { $client.Dispose() }
 }
 
-function Invoke-OriginHttpProbe {
-    param ([string]$HostName, [int]$Port, [string]$Scheme, [string]$HostHeader)
+function Test-SpoofedPort {
+    # True if the local network completes TCP handshakes for an unroutable address on this port,
+    # which means TCP "open" results on this port say nothing about the real destination.
+    param ([int]$Port)
 
-    $hostPart = if ($HostName -match ':') { "[$HostName]" } else { $HostName }   # bare IPv6 literal
-    $uri = "$($Scheme)://$($hostPart):$Port/"
-    $params = @{
-        Uri                  = $uri
-        Method               = 'GET'
-        TimeoutSec           = [math]::Max(1, [math]::Ceiling($TimeoutMs / 1000) * 2)
-        MaximumRedirection   = 0
-        SkipHttpErrorCheck   = $true
-        SkipCertificateCheck = $true
-        UseBasicParsing      = $true
-        ErrorAction          = 'Stop'
+    if (-not $script:SpoofedPorts.ContainsKey($Port)) {
+        $script:SpoofedPorts[$Port] = Test-TcpPort -Address '192.0.2.1' -Port $Port
+        if ($script:SpoofedPorts[$Port]) {
+            Write-Warning "This network completes TCP handshakes to 192.0.2.1:$Port (transparent proxy). TCP results on port $Port are ignored; the HTTP probe decides."
+        }
     }
-    if ($HostHeader -and $HostHeader -ne $HostName) { $params.Headers = @{ Host = $HostHeader } }
-
-    try {
-        $r = Invoke-WebRequest @params
-        return "$($Scheme.ToUpper()) $Port -> $([int]$r.StatusCode)"
-    }
-    catch {
-        $code = $_.Exception.Response.StatusCode
-        if ($code) { return "$($Scheme.ToUpper()) $Port -> $([int]$code)" }
-        return "$($Scheme.ToUpper()) $Port -> error: $($_.Exception.Message)"
-    }
+    return $script:SpoofedPorts[$Port]
 }
 
-function Get-RouteForwardPorts {
-    # Returns @(@{Scheme;PortProperty}) for one route's forwarding protocol.
+function Invoke-RawHttpProbe {
+    # Raw HTTP(S) GET to a specific IP over a direct socket. Avoids local DNS, system proxy settings and
+    # certificate validation, and captures the certificate actually presented so TLS inspection is visible.
+    param ([string]$Address, [int]$Port, [string]$Scheme, [string]$Sni, [string]$HostHeader)
+
+    $res = [ordered]@{
+        Address = $Address; Port = $Port; Scheme = $Scheme; StatusCode = $null; StatusLine = $null; Server = $null
+        CertSubject = $null; CertIssuer = $null; Intercepted = $false; Error = $null
+    }
+    $client = [System.Net.Sockets.TcpClient]::new([System.Net.IPAddress]::Parse($Address).AddressFamily)
+    $client.ReceiveTimeout = $TimeoutMs * 2
+    $client.SendTimeout = $TimeoutMs * 2
+    $stream = $null
+    try {
+        if (-not $client.ConnectAsync($Address, $Port).Wait($TimeoutMs)) { throw 'TCP connect timed out' }
+        $stream = $client.GetStream()
+
+        if ($Scheme -eq 'https') {
+            $ssl = [System.Net.Security.SslStream]::new($stream, $false, [System.Net.Security.RemoteCertificateValidationCallback] { $true })
+            $ssl.AuthenticateAsClient($Sni)
+            $cert = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new($ssl.RemoteCertificate)
+            $res.CertSubject = $cert.Subject
+            $res.CertIssuer = $cert.Issuer
+            if ($script:TlsInterceptIssuer -and $cert.Issuer -eq $script:TlsInterceptIssuer) { $res.Intercepted = $true }
+            $stream = $ssl
+        }
+
+        $req = "GET / HTTP/1.1`r`nHost: $HostHeader`r`nUser-Agent: Test-AFDExposure/1.0`r`nAccept: */*`r`nConnection: close`r`n`r`n"
+        $bytes = [System.Text.Encoding]::ASCII.GetBytes($req)
+        $stream.Write($bytes, 0, $bytes.Length)
+        $stream.Flush()
+
+        $reader = [System.IO.StreamReader]::new($stream, [System.Text.Encoding]::ASCII)
+        $line = $reader.ReadLine()
+        if ($line -notmatch '^HTTP/\d(?:\.\d)?\s+(\d{3})') { throw "Unexpected response: $line" }
+        $res.StatusCode = [int]$Matches[1]
+        $res.StatusLine = $line.Trim()
+        for ($i = 0; $i -lt 100; $i++) {
+            $h = $reader.ReadLine()
+            if (-not $h) { break }
+            if ($h -match '^Server:\s*(.+)$') { $res.Server = $Matches[1].Trim() }
+        }
+    }
+    catch { $res.Error = $_.Exception.GetBaseException().Message }
+    finally {
+        if ($stream) { $stream.Dispose() }
+        $client.Dispose()
+    }
+    return [PSCustomObject]$res
+}
+
+function Format-Probe {
+    param ($Probe)
+
+    $s = "$($Probe.Scheme)/$($Probe.Port) @$($Probe.Address) -> "
+    $s += if ($Probe.StatusLine) { $Probe.StatusLine } else { "error: $($Probe.Error)" }
+    if ($Probe.Server) { $s += " [Server: $($Probe.Server)]" }
+    if ($Probe.CertIssuer) { $s += " [Issuer: $($Probe.CertIssuer)]" }
+    if ($Probe.Intercepted) { $s += ' (TLS inspected)' }
+    return $s
+}
+
+function Get-RouteForwardSchemes {
     param ($Route)
 
-    $fwd = $Route.properties.forwardingProtocol
     $accepted = @($Route.properties.supportedProtocols)
-    switch ($fwd) {
+    switch ($Route.properties.forwardingProtocol) {
         'HttpsOnly' { return @('https') }
         'HttpOnly' { return @('http') }
         default {
@@ -280,6 +406,30 @@ if ($SubscriptionId -and $context.Subscription.Id -ne $SubscriptionId) {
 }
 $SubscriptionId = $context.Subscription.Id
 Write-Host "Subscription: $($context.Subscription.Name) ($SubscriptionId)" -ForegroundColor Cyan
+
+#endregion
+
+#region Network preflight
+
+Write-Host 'Network preflight' -ForegroundColor Cyan
+$directEgress = Test-TcpPort -Address '8.8.8.8' -Port 443
+if (-not $directEgress) {
+    Write-Warning ('Direct TCP to 8.8.8.8:443 failed, so this host likely has no direct internet egress (explicit proxy only). ' +
+        'Origin reachability will be reported as Unknown. Run from a host with direct egress.')
+}
+else {
+    $control = Invoke-RawHttpProbe -Address '8.8.8.8' -Port 443 -Scheme https -Sni 'dns.google' -HostHeader 'dns.google'
+    if ($control.CertIssuer -and $control.CertIssuer -notmatch 'Google Trust Services') {
+        $script:TlsInterceptIssuer = $control.CertIssuer
+        Write-Warning "TLS inspection detected. dns.google was presented a certificate issued by: $($control.CertIssuer)"
+    }
+    elseif ($control.Error) {
+        Write-Warning "TLS control to dns.google failed: $($control.Error)"
+    }
+    else {
+        Write-Host '  Direct egress OK; no TLS inspection seen on 443.'
+    }
+}
 
 #endregion
 
@@ -314,7 +464,6 @@ foreach ($afd in $profiles) {
     $customDomains = Invoke-ArmGet "$($afd.id)/customDomains"
     $originGroups = Invoke-ArmGet "$($afd.id)/originGroups"
 
-    # Routes per endpoint, keyed for reverse lookups
     $routes = [System.Collections.Generic.List[object]]::new()
     foreach ($ep in $endpoints) {
         foreach ($rt in (Invoke-ArmGet "$($ep.id)/routes")) {
@@ -324,7 +473,7 @@ foreach ($afd in $profiles) {
 
     #region Domains
 
-    # Endpoint default hostnames are included so you can see the expected Front Door resolution alongside custom domains
+    # Endpoint default hostnames are included so the expected Front Door resolution sits next to the custom domains
     $domainTargets = @()
     foreach ($ep in $endpoints) {
         $domainTargets += [PSCustomObject]@{
@@ -387,19 +536,20 @@ foreach ($afd in $profiles) {
         }
 
         $domainResults.Add([PSCustomObject]@{
-                Profile           = $afd.name
-                Type              = $d.Type
-                Name              = $d.Name
-                HostName          = $d.HostName
-                ValidationState   = $d.Validation
-                BoundEndpoints    = $endpointHosts -join ', '
-                Routes            = (@($d.Routes | ForEach-Object { "$($_.Endpoint.name)/$($_.Route.name)" }) -join ', ')
-                DnsStatus         = $dns.Status
-                CNAMEChain        = $dns.CNAMEs -join ' -> '
-                IPv4              = $dns.IPv4 -join ', '
-                IPv6              = $dns.IPv6 -join ', '
-                PointedAtAFD      = $pointed
-                Notes             = $detail
+                Profile         = $afd.name
+                Type            = $d.Type
+                Name            = $d.Name
+                HostName        = $d.HostName
+                ValidationState = $d.Validation
+                BoundEndpoints  = $endpointHosts -join ', '
+                Routes          = (@($d.Routes | ForEach-Object { "$($_.Endpoint.name)/$($_.Route.name)" }) -join ', ')
+                DnsSource       = $dns.Source
+                DnsStatus       = $dns.Status
+                CNAMEChain      = $dns.CNAMEs -join ' -> '
+                IPv4            = $dns.IPv4 -join ', '
+                IPv6            = $dns.IPv6 -join ', '
+                PointedAtAFD    = $pointed
+                Notes           = $detail
             })
     }
 
@@ -409,17 +559,14 @@ foreach ($afd in $profiles) {
 
     foreach ($og in $originGroups) {
         $ogRoutes = @($routes | Where-Object { "$($_.Route.properties.originGroup.id)".ToLowerInvariant() -eq $og.id.ToLowerInvariant() })
-        $schemes = @($ogRoutes | ForEach-Object { Get-RouteForwardPorts $_.Route } | Sort-Object -Unique)
+        $schemes = @($ogRoutes | ForEach-Object { Get-RouteForwardSchemes $_.Route } | Sort-Object -Unique)
         if (-not $schemes) { $schemes = @('https', 'http') }   # unused origin group: test both
 
         foreach ($origin in (Invoke-ArmGet "$($og.id)/origins")) {
             $p = $origin.properties
             $hostName = $p.hostName
+            $hostHeader = if ($p.originHostHeader) { $p.originHostHeader } else { $hostName }
             Write-Verbose "Testing origin $hostName"
-
-            $ports = @($schemes | ForEach-Object {
-                    [PSCustomObject]@{ Scheme = $_; Port = if ($_ -eq 'https') { [int]$p.httpsPort } else { [int]$p.httpPort } }
-                })
 
             $notes = [System.Collections.Generic.List[string]]::new()
             $privateLink = $null
@@ -433,7 +580,7 @@ foreach ($afd in $profiles) {
             $parsed = $null
             if ([System.Net.IPAddress]::TryParse($hostName, [ref]$parsed)) {
                 $dns = [PSCustomObject]@{
-                    Status = 'IP literal'; CNAMEs = @()
+                    Status = 'IP literal'; CNAMEs = @(); Source = 'n/a'
                     IPv4   = @(if ($parsed.AddressFamily -eq 'InterNetwork') { $hostName })
                     IPv6   = @(if ($parsed.AddressFamily -eq 'InterNetworkV6') { $hostName })
                 }
@@ -454,37 +601,54 @@ foreach ($afd in $profiles) {
             $privateIps = @($testIps | Where-Object { $_ -and (Test-PrivateIP $_) })
             if ($privateIps) { $notes.Add("Private IPs in public DNS: $($privateIps -join ', ')") }
 
-            # TCP reachability per port
+            # TCP and HTTP per port
             $portResults = @()
-            $anyOpen = $false
-            foreach ($pt in $ports) {
-                $open = @($publicIps | Where-Object { Test-TcpPort -Address $_ -Port $pt.Port })
-                if ($open) { $anyOpen = $true }
-                $portResults += [PSCustomObject]@{ Scheme = $pt.Scheme; Port = $pt.Port; OpenOn = $open }
-            }
+            $probes = @()
+            if ($directEgress -and $publicIps) {
+                foreach ($scheme in $schemes) {
+                    $port = if ($scheme -eq 'https') { [int]$p.httpsPort } else { [int]$p.httpPort }
+                    $spoofed = Test-SpoofedPort $port
+                    $open = @($publicIps | Where-Object { Test-TcpPort -Address $_ -Port $port })
+                    $portResults += [PSCustomObject]@{ Scheme = $scheme; Port = $port; OpenOn = $open; Spoofed = $spoofed }
 
-            $httpResults = @()
-            if ($HttpProbe -and $anyOpen) {
-                foreach ($pr in ($portResults | Where-Object { $_.OpenOn })) {
-                    $httpResults += Invoke-OriginHttpProbe -HostName $hostName -Port $pr.Port -Scheme $pr.Scheme -HostHeader $p.originHostHeader
+                    if (-not $SkipHttpProbe -and ($open -or $spoofed)) {
+                        $target = if ($open) { $open[0] } else { $publicIps[0] }
+                        $probes += Invoke-RawHttpProbe -Address $target -Port $port -Scheme $scheme -Sni $hostHeader -HostHeader $hostHeader
+                    }
+                    if (-not $open -and $port -notin 80, 443) {
+                        $notes.Add("Port $port closed from here; egress filtering on this network can cause a false negative")
+                    }
                 }
             }
 
-            # Overall assessment
+            $anySpoofed = [bool]($portResults | Where-Object Spoofed)
+            $realOpen = [bool]($portResults | Where-Object { $_.OpenOn -and -not $_.Spoofed })
+            $served = @($probes | Where-Object { $_.StatusCode -and $_.StatusCode -lt 400 })
+            $refused = @($probes | Where-Object { $_.StatusCode -ge 400 -and $_.StatusCode -notin 502, 503, 504 })
+            $gateway = @($probes | Where-Object { $_.StatusCode -in 502, 503, 504 })
+            $inspected = [bool]($probes | Where-Object Intercepted)
+
             $exposure =
             if ($dns.Status -notin 'NOERROR', 'IP literal') { "Not resolvable ($($dns.Status))" }
             elseif (-not $publicIps -and $privateIps) { 'Not exposed (private IP only)' }
             elseif (-not $publicIps) { 'Not tested (no public IPv4; use -IncludeIPv6)' }
-            elseif (-not $anyOpen) { 'Not reachable (TCP closed/filtered)' }
-            elseif ($HttpProbe) {
-                $codes = @($httpResults | ForEach-Object { if ($_ -match '-> (\d{3})$') { [int]$Matches[1] } })
-                if ($codes | Where-Object { $_ -lt 400 }) { 'EXPOSED (serves HTTP directly)' }
-                elseif ($codes) { 'Reachable (TCP open, HTTP refused/4xx-5xx)' }
-                else { 'Reachable (TCP open, HTTP probe failed)' }
+            elseif (-not $directEgress) { 'Unknown (no direct egress from this host)' }
+            elseif ($served) { 'EXPOSED (origin served HTTP directly)' }
+            elseif ($refused -and ($realOpen -or $inspected)) {
+                if ($inspected) { 'Reachable, HTTP 4xx (may be inspection proxy block page)' }
+                else { 'Reachable (TCP open, HTTP 4xx)' }
             }
-            else { 'Reachable (TCP open)' }
+            elseif ($gateway -and ($anySpoofed -or $inspected)) { 'Likely not reachable (proxy returned 502/503/504)' }
+            elseif ($realOpen -and $gateway) { 'Reachable (TCP open, HTTP 5xx)' }
+            elseif ($realOpen -and $SkipHttpProbe) { 'Reachable (TCP open)' }
+            elseif ($realOpen) { 'Reachable (TCP open, HTTP probe failed)' }
+            elseif ($anySpoofed -and $SkipHttpProbe) { 'Unknown (network spoofs TCP; HTTP probe skipped)' }
+            elseif ($anySpoofed) { 'Likely not reachable (proxy could not complete request)' }
+            else { 'Not reachable (TCP closed/filtered)' }
 
-            if ($privateLink -and $anyOpen) { $notes.Add('Private Link origin is also reachable on its public endpoint; consider disabling public network access') }
+            if ($privateLink -and $exposure -match '^(EXPOSED|Reachable)') {
+                $notes.Add('Private Link origin is also reachable on its public endpoint; consider disabling public network access')
+            }
 
             $originResults.Add([PSCustomObject]@{
                     Profile          = $afd.name
@@ -495,13 +659,14 @@ foreach ($afd in $profiles) {
                     Enabled          = $p.enabledState
                     UsedByRoutes     = (@($ogRoutes | ForEach-Object { "$($_.Endpoint.name)/$($_.Route.name) [$($_.Route.properties.forwardingProtocol)]" }) -join ', ')
                     PrivateLink      = $privateLink
+                    DnsSource        = $dns.Source
                     DnsStatus        = $dns.Status
                     CNAMEChain       = $dns.CNAMEs -join ' -> '
                     IPv4             = $dns.IPv4 -join ', '
                     IPv6             = $dns.IPv6 -join ', '
-                    PortsTested      = (@($portResults | ForEach-Object { "$($_.Scheme)/$($_.Port)" }) -join ', ')
-                    OpenPorts        = (@($portResults | Where-Object { $_.OpenOn } | ForEach-Object { "$($_.Port) on $($_.OpenOn -join '/')" }) -join '; ')
-                    HttpProbe        = $httpResults -join '; '
+                    PortsTested      = (@($portResults | ForEach-Object { "$($_.Scheme)/$($_.Port)" + $(if ($_.Spoofed) { ' (TCP spoofed)' }) }) -join ', ')
+                    OpenPorts        = (@($portResults | Where-Object { $_.OpenOn -and -not $_.Spoofed } | ForEach-Object { "$($_.Port) on $($_.OpenOn -join '/')" }) -join '; ')
+                    HttpProbe        = (@($probes | ForEach-Object { Format-Probe $_ }) -join '; ')
                     Exposure         = $exposure
                     Notes            = $notes -join '; '
                 })
@@ -519,7 +684,7 @@ Write-Host "`nDomains" -ForegroundColor Cyan
 $domainResults | Format-Table Profile, Type, HostName, PointedAtAFD, DnsStatus, CNAMEChain, IPv4 -AutoSize -Wrap | Out-Host
 
 Write-Host 'Origins' -ForegroundColor Cyan
-$originResults | Format-Table Profile, OriginGroup, HostName, PortsTested, OpenPorts, HttpProbe, Exposure -AutoSize -Wrap | Out-Host
+$originResults | Format-Table Profile, OriginGroup, HostName, PortsTested, OpenPorts, Exposure -AutoSize -Wrap | Out-Host
 
 if ($OutputDirectory) {
     if (-not (Test-Path $OutputDirectory)) { New-Item -ItemType Directory -Path $OutputDirectory | Out-Null }
