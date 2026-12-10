@@ -54,7 +54,7 @@
     DateCreated: 2026-12-09
     Author: Andy Giesen
 
-    Prerequisites: PowerShell 7+, Install-Module Az.Accounts
+    Prerequisites: PowerShell 7+, Install-Module Az.Accounts; Install-Module ImportExcel (for -OutputDirectory)
     Scope: Azure Front Door Standard/Premium (Microsoft.Cdn). Front Door (classic) is not covered.
 
   .PARAMETER SubscriptionId
@@ -81,7 +81,9 @@
     would report false negatives.
 
   .PARAMETER OutputDirectory
-    Writes AFD-Paths-<timestamp>.csv to this directory.
+    Writes one Excel workbook per profile to this directory, named AFD-<ProfileName>-<timestamp>.xlsx, with three
+    sheets: Paths (one row per domain-to-origin path), Domains and Origins. Requires the ImportExcel module, which is
+    checked before the scan starts.
 
   .EXAMPLE
     .\Test-AFDExposure.ps1 -SubscriptionId 00000000-0000-0000-0000-000000000000 -ResourceGroupName rg-edge -ProfileName afd-prod
@@ -89,7 +91,7 @@
   .EXAMPLE
     .\Test-AFDExposure.ps1 -OutputDirectory C:\Temp\AFD
 
-    Audits every Front Door Standard/Premium profile in the current subscription and exports CSVs.
+    Audits every Front Door Standard/Premium profile in the current subscription and writes a workbook per profile.
 #>
 
 #Requires -Version 7.0
@@ -114,6 +116,13 @@ $ApiVersion = '2025-04-15'
 
 if ($ProfileName -and -not $ResourceGroupName) {
     throw 'ProfileName requires ResourceGroupName.'
+}
+if ($OutputDirectory) {
+    # Fail before the scan, not after it
+    if (-not (Get-Module -ListAvailable -Name ImportExcel)) {
+        throw 'OutputDirectory requires the ImportExcel module: Install-Module ImportExcel -Scope CurrentUser'
+    }
+    Import-Module ImportExcel
 }
 
 #region Helpers
@@ -806,9 +815,63 @@ foreach ($row in ($pathResults | Sort-Object Profile, Domain, Route)) {
 
 if ($OutputDirectory) {
     if (-not (Test-Path $OutputDirectory)) { New-Item -ItemType Directory -Path $OutputDirectory | Out-Null }
-    $pathCsv = Join-Path $OutputDirectory "AFD-Paths-$(Get-Date -Format 'yyyyMMdd-HHmmss').csv"
-    $pathResults | Export-Csv -Path $pathCsv -NoTypeInformation
-    Write-Host "Exported: $pathCsv" -ForegroundColor Green
+    $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+    $invalid = [regex]::Escape(-join [System.IO.Path]::GetInvalidFileNameChars())
+
+    foreach ($afdName in ($profiles.name | Sort-Object -Unique)) {
+        $safeName = $afdName -replace "[$invalid]", '_'
+        $xlsx = Join-Path $OutputDirectory "AFD-$safeName-$stamp.xlsx"
+
+        $sheets = [ordered]@{
+            Paths   = @($pathResults | Where-Object Profile -eq $afdName | Sort-Object Domain, Route)
+            Domains = @($domainResults | Where-Object Profile -eq $afdName)
+            Origins = @($originResults | Where-Object Profile -eq $afdName)
+        }
+
+        foreach ($sheet in $sheets.Keys) {
+            $rows = $sheets[$sheet]
+            if (-not $rows) { continue }
+
+            $common = @{
+                Path          = $xlsx
+                WorksheetName = $sheet
+                TableName     = $sheet
+                TableStyle    = 'Medium2'
+                AutoSize      = $true
+                FreezeTopRow  = $true
+            }
+
+            # Color verdict columns. BeginsWith keeps "Not reachable" from matching "Reachable".
+            $cols = @($rows[0].PSObject.Properties.Name)
+            $conditional = @()
+            $exposureIdx = $cols.IndexOf('Exposure')
+            if ($exposureIdx -ge 0) {
+                $range = '{0}2:{0}{1}' -f (Get-ExcelColumnName ($exposureIdx + 1)).ColumnName, ($rows.Count + 1)
+                $conditional += New-ConditionalText -Range $range -ConditionalType BeginsWith -Text 'EXPOSED' -BackgroundColor LightPink -ConditionalTextColor DarkRed
+                $conditional += New-ConditionalText -Range $range -ConditionalType BeginsWith -Text 'Reachable' -BackgroundColor LightYellow -ConditionalTextColor DarkGoldenrod
+                foreach ($ok in 'Not exposed', 'Not reachable', 'Likely not') {
+                    $conditional += New-ConditionalText -Range $range -ConditionalType BeginsWith -Text $ok -BackgroundColor LightGreen -ConditionalTextColor DarkGreen
+                }
+            }
+            $afdIdx = $cols.IndexOf('PointedAtAFD')
+            if ($afdIdx -ge 0) {
+                $range = '{0}2:{0}{1}' -f (Get-ExcelColumnName ($afdIdx + 1)).ColumnName, ($rows.Count + 1)
+                $conditional += New-ConditionalText -Range $range -ConditionalType BeginsWith -Text 'No' -BackgroundColor LightPink -ConditionalTextColor DarkRed
+                $conditional += New-ConditionalText -Range $range -ConditionalType BeginsWith -Text 'Yes - other' -BackgroundColor LightYellow -ConditionalTextColor DarkGoldenrod
+            }
+            if ($conditional) { $common.ConditionalText = $conditional }
+
+            $pkg = $rows | Export-Excel @common -PassThru
+            # Cap very wide columns (Path, HttpProbe, Notes) and wrap them instead
+            $ws = $pkg.Workbook.Worksheets[$sheet]
+            for ($c = 1; $c -le $ws.Dimension.End.Column; $c++) {
+                $col = $ws.Column($c)
+                if ($col.Width -gt 80) { $col.Width = 80; $col.Style.WrapText = $true }
+            }
+            Close-ExcelPackage $pkg
+        }
+        Write-Host "Exported: $xlsx" -ForegroundColor Green
+    }
 }
 
 # Paths is the joined view; Domains and Origins hold the same data unduplicated for scripting
