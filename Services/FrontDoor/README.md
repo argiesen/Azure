@@ -36,9 +36,9 @@ Adds a new site to an existing profile and endpoint. The profile, endpoint, and 
 | Route on the endpoint | `<primary-domain>-route` | Pattern `/*`, accepts HTTP and HTTPS, forwarding protocol MatchRequest, HTTPS redirect enabled |
 | WAF association | Added to the existing security policy | Pattern `/*` for each custom domain; existing associations are preserved |
 
-The origin host name and origin host header are derived from the primary domain by inserting `-origin` after the first label. For `www.contoso.com` the origin is `www-origin.contoso.com`. That DNS name must exist and resolve to the backend before traffic will flow. To use a different origin, edit `$OriginHostName` and `$OriginHostHeader` near the top of the script.
+The origin host name comes from `-OriginHostName` and is also used as the origin host header. If `-OriginHostName` is omitted, it is derived from the primary domain by inserting `-origin` after the first label: `www.contoso.com` becomes `www-origin.contoso.com`. That name must resolve to the backend before traffic will flow.
 
-Each step checks for an existing resource first, so the script can be rerun after a partial failure.
+Each step checks for an existing resource first, so the script can be rerun after a partial failure. Existing resources are not modified. If the origin already exists with a different host name than the one requested, the script prints a warning and leaves it unchanged.
 
 ### Usage
 
@@ -51,14 +51,14 @@ Each step checks for an existing resource first, so the script can be rerun afte
     -SecurityPolicyName sp-default `
     -PrimaryDomainName www.contoso.com `
     -CustomDomainName www.contoso.com, contoso.com `
-    -HealthProbeEnabled
+    -OriginHostName app-contoso-web.azurewebsites.net
 ```
 
 The primary domain is added to `-CustomDomainName` automatically if it is not already listed.
 
 ### Output
 
-A table of DNS records to create for each domain: the TXT record and token for domain validation, and the CNAME to the endpoint host name. Apex domains cannot use a CNAME; use an Azure DNS alias record or your DNS provider's equivalent.
+A table of DNS records to create for each domain: the `_dnsauth.<domain>` TXT record and token for domain validation, and the CNAME to the endpoint host name. Apex domains cannot use a CNAME; use an Azure DNS alias record or your DNS provider's equivalent.
 
 ### Parameters
 
@@ -69,8 +69,9 @@ A table of DNS records to create for each domain: the TXT record and token for d
 | `ProfileName` | Yes | Existing Front Door profile |
 | `EndpointName` | Yes | Existing endpoint that receives the route |
 | `SecurityPolicyName` | Yes | Existing security policy to associate the domains with |
-| `PrimaryDomainName` | Yes | Domain used to name the origin group, origin, and route, and to derive the origin host name |
+| `PrimaryDomainName` | Yes | Domain used to name the origin group, origin, and route |
 | `CustomDomainName` | Yes | All domains to add to the route and WAF policy |
+| `OriginHostName` | No | Backend host name or IP that Front Door forwards to, also used as the origin host header. Defaults to the primary domain with `-origin` inserted after the first label |
 | `HealthProbeEnabled` | No | Enables the origin group health probe. Leave off for single-origin groups, where probes add origin load without improving failover |
 
 ## Test-AFDExposure.ps1

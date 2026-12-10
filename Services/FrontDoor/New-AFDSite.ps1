@@ -20,7 +20,7 @@
     DateCreated: 2026-02-23
     Author: Andy Giesen (agiesen@compunet.biz)
 
-    Prerequisites: Install-Module Az
+    Prerequisites: PowerShell 7+, Install-Module Az
 
   .PARAMETER SubscriptionId
     The subscription ID where the AFD profile exists.
@@ -42,7 +42,16 @@
     
   .PARAMETER CustomDomainName
     An array of custom domain names to add (e.g. "www.contoso.com", "contoso.com"). These domains will be associated with the route and WAF policy.
+
+  .PARAMETER OriginHostName
+    The backend host name or IP address Front Door forwards to (e.g. "app-contoso-web.azurewebsites.net"). Also used as the origin host header.
+    If omitted, it is derived from the primary domain by inserting "-origin" after the first label: "www.contoso.com" becomes "www-origin.contoso.com".
+
+  .PARAMETER HealthProbeEnabled
+    Enables the origin group health probe (HTTPS GET / every 60 seconds). Leave off for single-origin groups.
 #>
+
+#Requires -Version 7.0
 
 param (
     [Parameter(Mandatory = $true)]
@@ -59,6 +68,9 @@ param (
     [string]$PrimaryDomainName,
     [Parameter(Mandatory = $true)]
     [string[]]$CustomDomainName,
+    [Parameter(Mandatory = $false)]
+    [ValidatePattern('^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$')]
+    [string]$OriginHostName,
     [Parameter(Mandatory = $false)]
     [switch]$HealthProbeEnabled
 )
@@ -79,8 +91,12 @@ if (-not ($CustomDomainName -contains $PrimaryDomainName)) {
 # Origin group + origin to create
 $OriginGroupName        = $PrimaryDomainName.Replace(".", "-") + "-origin-group"
 $OriginName             = $PrimaryDomainName.Replace(".", "-") + "-origin"
-$OriginHostName         = $PrimaryDomainName.Substring(0, $PrimaryDomainName.IndexOf(".")) + "-origin" + $PrimaryDomainName.Substring($PrimaryDomainName.IndexOf(".")) # backend hostname
-$OriginHostHeader       = $PrimaryDomainName.Substring(0, $PrimaryDomainName.IndexOf(".")) + "-origin" + $PrimaryDomainName.Substring($PrimaryDomainName.IndexOf(".")) # usually same as origin hostname
+if ([string]::IsNullOrWhiteSpace($OriginHostName)) {
+    # Default convention: www.contoso.com -> www-origin.contoso.com
+    $OriginHostName     = $PrimaryDomainName.Substring(0, $PrimaryDomainName.IndexOf(".")) + "-origin" + $PrimaryDomainName.Substring($PrimaryDomainName.IndexOf("."))
+}
+$OriginHostName         = $OriginHostName.ToLower()   # backend hostname
+$OriginHostHeader       = $OriginHostName             # usually same as origin hostname
 $OriginHttpPort         = 80
 $OriginHttpsPort        = 443
 $OriginPriority         = 1
@@ -151,7 +167,7 @@ foreach ($domain in $CustomDomainName) {
 
       # Collect DNS records for output to validate then migrate the domain:
       $DnsRecords += [PSCustomObject]@{
-        TxtRecord           = "_auth." + $customDomain.HostName
+        TxtRecord           = "_dnsauth." + $customDomain.HostName
         TxtValue            = $customDomain.ValidationPropertyValidationToken
         CnameRecord         = $customDomain.HostName
         CnameValue          = $endpoint.HostName
@@ -167,7 +183,7 @@ foreach ($domain in $CustomDomainName) {
 
       # Collect DNS records for output to validate then migrate the domain:
       $DnsRecords += [PSCustomObject]@{
-        TxtRecord           = "_auth." + $customDomain.HostName
+        TxtRecord           = "_dnsauth." + $customDomain.HostName
         TxtValue            = $customDomain.ValidationPropertyValidationToken
         CnameRecord         = $customDomain.HostName
         CnameValue          = $endpoint.HostName
@@ -190,6 +206,17 @@ $checkOriginGroup = Get-AzFrontDoorCdnOriginGroup `
 if ($null -ne $checkOriginGroup) {
     $originGroup = $checkOriginGroup
     Write-Host "Origin group already exists: $($checkOriginGroup.Name)"
+
+    # Existing origins are not modified; flag a mismatch so a new -OriginHostName is not silently ignored
+    $existingOrigin = Get-AzFrontDoorCdnOrigin `
+      -ResourceGroupName $ResourceGroupName `
+      -ProfileName       $ProfileName `
+      -OriginGroupName   $OriginGroupName `
+      -OriginName        $OriginName `
+      -ErrorAction SilentlyContinue
+    if ($null -ne $existingOrigin -and $existingOrigin.HostName -ne $OriginHostName) {
+        Write-Warning "Existing origin '$OriginName' points to '$($existingOrigin.HostName)', not '$OriginHostName'. It was not changed; update it in the portal or with Update-AzFrontDoorCdnOrigin."
+    }
 } else {
     $healthProbe = New-AzFrontDoorCdnOriginGroupHealthProbeSettingObject `
       -ProbeIntervalInSecond 60 `
@@ -316,7 +343,7 @@ foreach ($domainId in $customDomains) {
   $updatedAssociations += $newAssociation
   $addedAssociation = $true
 
-  Write-Host "Associating domanin to security policy: $SecurityPolicyName ($($domainId.HostName))"
+  Write-Host "Associating domain to security policy: $SecurityPolicyName ($($domainId.HostName))"
 }
 
 if ($addedAssociation) {
