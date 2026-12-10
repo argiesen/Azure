@@ -22,9 +22,9 @@ New-AzKeyVault -Name vault01-test-usw2 -ResourceGroupName rg-vm01-test-usw2 -Loc
 #Enable value for template deployment
 Set-AzKeyVaultAccessPolicy -VaultName vault01-test-usw2 -EnabledForTemplateDeployment
 #Allow user to retrieve secrets from the key vault
-Set-AzKeyVaultAccessPolicy -VaultName vault01-test-usw2 -UserPrincipalName 'agiesen_compunet.biz#EXT#@piratearg.onmicrosoft.com' -PermissionsToSecrets get,set,delete
+Set-AzKeyVaultAccessPolicy -VaultName vault01-test-usw2 -UserPrincipalName '<user-principal-name>' -PermissionsToSecrets get,set,delete
 #Convert password to secure string
-$secretvalue = ConvertTo-SecureString 'azCnet2020!@#' -AsPlainText -Force
+$secretvalue = ConvertTo-SecureString '<local-admin-password>' -AsPlainText -Force
 #Set password into key vault
 $secret = Set-AzKeyVaultSecret -VaultName vault01-test-usw2 -Name 'LocalAdminPassword' -SecretValue $secretvalue
 
@@ -33,13 +33,13 @@ $secret = Set-AzKeyVaultSecret -VaultName vault01-test-usw2 -Name 'LocalAdminPas
 
 #Get Resource ID for reference in parameters file
 Get-AzKeyVault | fl VaultName,ResourceID
-/subscriptions/9750ea4e-1411-4074-a4c6-daa71a401443/resourceGroups/rg-vm01-test-usw2/providers/Microsoft.KeyVault/vaults/vault01-test-usw21
+/subscriptions/<subscription-id>/resourceGroups/rg-vm01-test-usw2/providers/Microsoft.KeyVault/vaults/vault01-test-usw21
 
 #Pass reference in parameters value
 		"adminPassword": {
             "reference": {
 				"keyVault": {
-				"id": "/subscriptions/9750ea4e-1411-4074-a4c6-daa71a401443/resourceGroups/rg-vm01-test-usw2/providers/Microsoft.KeyVault/vaults/vault01-test-usw2"
+				"id": "/subscriptions/<subscription-id>/resourceGroups/rg-vm01-test-usw2/providers/Microsoft.KeyVault/vaults/vault01-test-usw2"
 				},
 				"secretName": "LocalAdminPassword"
 			}

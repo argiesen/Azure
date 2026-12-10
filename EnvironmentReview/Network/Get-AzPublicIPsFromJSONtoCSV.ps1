@@ -1,5 +1,5 @@
 # Load the JSON file
-$jsonContent = Get-Content -Path "BBSI-Legacy-AllAzurePublicIPDetails.json" -Raw | ConvertFrom-Json
+$jsonContent = Get-Content -Path "AllAzurePublicIPDetails.json" -Raw | ConvertFrom-Json
 
 # Initialize an array to store the extracted data
 $dataArray = @()
@@ -64,4 +64,4 @@ foreach ($subscription in $jsonContent.PSObject.Properties) {
 }
 
 # Export the data to a CSV file
-$dataArray | Export-Csv -Path "BBSI-Legacy-AllAzurePublicIPDetails.csv" -NoTypeInformation
+$dataArray | Export-Csv -Path "AllAzurePublicIPDetails.csv" -NoTypeInformation

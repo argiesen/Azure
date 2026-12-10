@@ -1,5 +1,5 @@
-$managementGroupName = "azdojo-intermediate-mg"
-$policyFolder = "C:\GitHub\EME\policy\requiredTags"
+$managementGroupName = "<management-group-name>"
+$policyFolder = "<path-to-policy-json-folder>"
 
 $policyDefinitions = @()
 $policySetDefinitions = @()

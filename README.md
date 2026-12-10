@@ -22,7 +22,7 @@ Most assessment scripts iterate over every subscription the signed-in account ca
 | [Roles](Roles) | Custom RBAC role definitions |
 | [ARMTemplates](ARMTemplates) | ARM templates |
 | [Tools](Tools) | Setup for third-party tools |
-| Repository root | Subscription-wide operational scripts and notes |
+| Repository root | Subscription-wide operational scripts and command notes |
 
 ## Environment review
 
@@ -34,7 +34,7 @@ Read-only scripts that export network configuration across all subscriptions. Ou
 | [Get-AzNSGsToJSON.ps1](EnvironmentReview/Network/Get-AzNSGsToJSON.ps1) | JSON | NSGs and rules grouped by subscription |
 | [Get-AzPublicIPsToCSV.ps1](EnvironmentReview/Network/Get-AzPublicIPsToCSV.ps1) | CSV | Public IP addresses and the resources they are associated with |
 | [Get-AzPublicIPsToJSON.ps1](EnvironmentReview/Network/Get-AzPublicIPsToJSON.ps1) | JSON | Public IP addresses grouped by subscription |
-| [Get-AzPublicIPsFromJSONtoCSV.ps1](EnvironmentReview/Network/Get-AzPublicIPsFromJSONtoCSV.ps1) | CSV | Converts the public IP JSON export to CSV. Edit the input and output file names before use |
+| [Get-AzPublicIPsFromJSONtoCSV.ps1](EnvironmentReview/Network/Get-AzPublicIPsFromJSONtoCSV.ps1) | CSV | Converts the output of `Get-AzPublicIPsToJSON.ps1` (`AllAzurePublicIPDetails.json`) to CSV |
 | [Get-AzStoragePublicContainers.ps1](EnvironmentReview/Network/Get-AzStoragePublicContainers.ps1) | CSV | Blob containers that allow anonymous access on storage accounts with public network access enabled |
 | [Get-AzVirtualNetworksToJSON.ps1](EnvironmentReview/Network/Get-AzVirtualNetworksToJSON.ps1) | JSON | Virtual networks and subnets |
 | [Get-AzVirtualNetworkSubnetsToCSV.ps1](EnvironmentReview/Network/Get-AzVirtualNetworkSubnetsToCSV.ps1) | CSV | Subnets, one row per subnet |
@@ -74,6 +74,13 @@ These scripts use the AzureAD PowerShell module, which Microsoft has retired. Th
 | [Disable-ManagedDiskExternalAccess.ps1](Disable-ManagedDiskExternalAccess.ps1) | Yes | Sets the network access policy on managed disks to `DenyAll`, blocking SAS export and import. Prompts for an optional subscription and resource group filter |
 | [Remove-DiagnosticsSettings.ps1](Remove-DiagnosticsSettings.ps1) | Yes | Removes diagnostic settings that send to a specific Log Analytics workspace. Runs in dry-run mode by default; set the workspace ID and tenant ID before use |
 | [Update-VMHostnameTag.ps1](Update-VMHostnameTag.ps1) | Yes | Azure Automation runbook that tags each VM with its guest OS hostname, using Run Command and a system-assigned managed identity |
+
+Command notes, with placeholders in angle brackets to replace before use:
+
+| File | Description |
+|---|---|
+| [Azure Keyvault.txt](Azure%20Keyvault.txt) | Create a key vault, store a VM local admin password, and reference it from an ARM template parameter file |
+| [Azure VPN Config.txt](Azure%20VPN%20Config.txt) | Deploy a VPN gateway and a site-to-site connection to an on-premises network |
 
 ## Policies
 

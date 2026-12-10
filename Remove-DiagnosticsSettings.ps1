@@ -1,4 +1,5 @@
-$sentinel_laws_id = "/subscriptions/697ec65f-7ce2-41a0-baae-f0b68fe16ee6/resourcegroups/290-corp-sentinel-prod-central/providers/microsoft.operationalinsights/workspaces/290-corp-sentinel-loganalytics"
+$TenantId = "<tenant-id>"
+$sentinel_laws_id = "/subscriptions/<subscription-id>/resourcegroups/<resource-group>/providers/microsoft.operationalinsights/workspaces/<workspace-name>"
 $DryRun = $true
 
 if($DryRun) {
@@ -7,7 +8,7 @@ if($DryRun) {
   Write-Warning "DRY RUN NOT ENABLED!"
 }
 
-Get-AzSubscription -TenantId 30911934-7663-410b-b282-10e95eda882c | ForEach-Object {
+Get-AzSubscription -TenantId $TenantId | ForEach-Object {
   Set-AzContext $_.id | Out-Null
   Write-Output "Subscription: $($_.Name)"
   

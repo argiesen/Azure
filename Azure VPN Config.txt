@@ -40,7 +40,7 @@ $LNGName1      = "PremiseSiteName"
 $LNGPrefix1    = "10.61.0.0/16"
 $LNGPrefix2    = "10.62.0.0/16"
 $LNGIP1        = "131.107.72.22"
-$SharedKey     = 'AzureA1b2C3'
+$SharedKey     = '<shared-key>'
 
 
 #Create VPN GW
