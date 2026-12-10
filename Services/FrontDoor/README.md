@@ -36,9 +36,11 @@ Adds a new site to an existing profile and endpoint. The profile, endpoint, and 
 | Route on the endpoint | `<primary-domain>-route` | Pattern `/*`, accepts HTTP and HTTPS, forwarding protocol MatchRequest, HTTPS redirect enabled |
 | WAF association | Added to the existing security policy | Pattern `/*` for each custom domain; existing associations are preserved |
 
-The origin host name comes from `-OriginHostName` and is also used as the origin host header. If `-OriginHostName` is omitted, it is derived from the primary domain by inserting `-origin` after the first label: `www.contoso.com` becomes `www-origin.contoso.com`. That name must resolve to the backend before traffic will flow.
+The origin host name comes from `-OriginHostName`. If it is omitted, it is derived from the primary domain by inserting `-origin` after the first label: `www.contoso.com` becomes `www-origin.contoso.com`. That name must resolve to the backend before traffic will flow.
 
-Each step checks for an existing resource first, so the script can be rerun after a partial failure. Existing resources are not modified. If the origin already exists with a different host name than the one requested, the script prints a warning and leaves it unchanged.
+The origin host header comes from `-OriginHostHeader` and defaults to the origin host name. Front Door sends it as the Host header and uses it for TLS SNI and certificate validation, so the origin's certificate must cover it. Set it when Front Door connects to one name but the origin serves the site under another, for example an IP address origin or a shared load balancer.
+
+Each step checks for an existing resource first, so the script can be rerun after a partial failure. Existing resources are not modified. If the origin already exists with a different host name or host header than the one requested, the script prints a warning and leaves it unchanged.
 
 ### Usage
 
@@ -71,7 +73,8 @@ A table of DNS records to create for each domain: the `_dnsauth.<domain>` TXT re
 | `SecurityPolicyName` | Yes | Existing security policy to associate the domains with |
 | `PrimaryDomainName` | Yes | Domain used to name the origin group, origin, and route |
 | `CustomDomainName` | Yes | All domains to add to the route and WAF policy |
-| `OriginHostName` | No | Backend host name or IP that Front Door forwards to, also used as the origin host header. Defaults to the primary domain with `-origin` inserted after the first label |
+| `OriginHostName` | No | Backend host name or IP that Front Door forwards to. Defaults to the primary domain with `-origin` inserted after the first label |
+| `OriginHostHeader` | No | Host header (and TLS SNI) sent to the origin. Defaults to `OriginHostName` |
 | `HealthProbeEnabled` | No | Enables the origin group health probe. Leave off for single-origin groups, where probes add origin load without improving failover |
 
 ## Test-AFDExposure.ps1

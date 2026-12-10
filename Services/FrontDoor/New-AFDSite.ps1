@@ -44,8 +44,13 @@
     An array of custom domain names to add (e.g. "www.contoso.com", "contoso.com"). These domains will be associated with the route and WAF policy.
 
   .PARAMETER OriginHostName
-    The backend host name or IP address Front Door forwards to (e.g. "app-contoso-web.azurewebsites.net"). Also used as the origin host header.
+    The backend host name or IP address Front Door forwards to (e.g. "app-contoso-web.azurewebsites.net").
     If omitted, it is derived from the primary domain by inserting "-origin" after the first label: "www.contoso.com" becomes "www-origin.contoso.com".
+
+  .PARAMETER OriginHostHeader
+    The Host header Front Door sends to the origin, and the name it uses for TLS SNI and certificate validation.
+    Defaults to OriginHostName. Set it when the origin serves the site under a different name than the one Front Door
+    connects to, for example an IP address origin or a load balancer serving "www.contoso.com".
 
   .PARAMETER HealthProbeEnabled
     Enables the origin group health probe (HTTPS GET / every 60 seconds). Leave off for single-origin groups.
@@ -72,6 +77,9 @@ param (
     [ValidatePattern('^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$')]
     [string]$OriginHostName,
     [Parameter(Mandatory = $false)]
+    [ValidatePattern('^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$')]
+    [string]$OriginHostHeader,
+    [Parameter(Mandatory = $false)]
     [switch]$HealthProbeEnabled
 )
 
@@ -96,7 +104,10 @@ if ([string]::IsNullOrWhiteSpace($OriginHostName)) {
     $OriginHostName     = $PrimaryDomainName.Substring(0, $PrimaryDomainName.IndexOf(".")) + "-origin" + $PrimaryDomainName.Substring($PrimaryDomainName.IndexOf("."))
 }
 $OriginHostName         = $OriginHostName.ToLower()   # backend hostname
-$OriginHostHeader       = $OriginHostName             # usually same as origin hostname
+if ([string]::IsNullOrWhiteSpace($OriginHostHeader)) {
+    $OriginHostHeader   = $OriginHostName             # usually same as origin hostname
+}
+$OriginHostHeader       = $OriginHostHeader.ToLower()
 $OriginHttpPort         = 80
 $OriginHttpsPort        = 443
 $OriginPriority         = 1
@@ -207,7 +218,7 @@ if ($null -ne $checkOriginGroup) {
     $originGroup = $checkOriginGroup
     Write-Host "Origin group already exists: $($checkOriginGroup.Name)"
 
-    # Existing origins are not modified; flag a mismatch so a new -OriginHostName is not silently ignored
+    # Existing origins are not modified; flag a mismatch so new -OriginHostName/-OriginHostHeader values are not silently ignored
     $existingOrigin = Get-AzFrontDoorCdnOrigin `
       -ResourceGroupName $ResourceGroupName `
       -ProfileName       $ProfileName `
@@ -216,6 +227,9 @@ if ($null -ne $checkOriginGroup) {
       -ErrorAction SilentlyContinue
     if ($null -ne $existingOrigin -and $existingOrigin.HostName -ne $OriginHostName) {
         Write-Warning "Existing origin '$OriginName' points to '$($existingOrigin.HostName)', not '$OriginHostName'. It was not changed; update it in the portal or with Update-AzFrontDoorCdnOrigin."
+    }
+    if ($null -ne $existingOrigin -and $existingOrigin.OriginHostHeader -ne $OriginHostHeader) {
+        Write-Warning "Existing origin '$OriginName' sends host header '$($existingOrigin.OriginHostHeader)', not '$OriginHostHeader'. It was not changed; update it in the portal or with Update-AzFrontDoorCdnOrigin."
     }
 } else {
     $healthProbe = New-AzFrontDoorCdnOriginGroupHealthProbeSettingObject `
@@ -259,7 +273,7 @@ if ($null -ne $checkOriginGroup) {
       -Priority            $OriginPriority `
       -Weight              $OriginWeight
 
-    Write-Host "Created origin: $($origin.Name) ($OriginHostName)"
+    Write-Host "Created origin: $($origin.Name) ($OriginHostName, host header $OriginHostHeader)"
 }
 
 # -----------------------------
