@@ -41,6 +41,10 @@
       Under inspection, a 2xx/3xx still means the origin served content to this network. A 4xx may be a proxy
       block page and a 502/503/504 usually means the proxy could not reach the origin; both are annotated.
 
+    Output is one row per path: domain -> public DNS -> AFD endpoint/route -> origin group/origin -> origin public
+    DNS -> reachability. A Path column summarizes each row on one line. Domains not attached to a route and origin
+    groups no route uses get their own rows, so nothing is dropped.
+
     Reachability is tested from the machine running the script. Origins that allowlist this network's egress IPs
     will look open even when they are closed to everyone else. For an authoritative answer, run it from a host
     outside the corporate network.
@@ -77,7 +81,7 @@
     would report false negatives.
 
   .PARAMETER OutputDirectory
-    Writes AFD-Domains-<timestamp>.csv and AFD-Origins-<timestamp>.csv to this directory.
+    Writes AFD-Paths-<timestamp>.csv to this directory.
 
   .EXAMPLE
     .\Test-AFDExposure.ps1 -SubscriptionId 00000000-0000-0000-0000-000000000000 -ResourceGroupName rg-edge -ProfileName afd-prod
@@ -374,6 +378,63 @@ function Format-Probe {
     return $s
 }
 
+function Join-Resolution {
+    param ([string]$Chain, [string]$IPv4, [string]$IPv6, [string]$Status)
+
+    $ips = if ($IPv4) { $IPv4 } else { $IPv6 }
+    $parts = @($Chain, $ips) | Where-Object { $_ }
+    if (-not $parts) { return "($Status)" }
+    return $parts -join ' -> '
+}
+
+function New-PathRow {
+    # One row per domain -> route -> origin. Any of Domain, RoutePair, Origin may be null.
+    param ($ProfileName, $Domain, $RoutePair, $OriginGroupName, $Origin)
+
+    $rt = $RoutePair.Route
+    $domainRes = if ($Domain) { Join-Resolution $Domain.CNAMEChain $Domain.IPv4 $Domain.IPv6 $Domain.DnsStatus }
+    $originRes = if ($Origin.DnsStatus -eq 'IP literal') { 'IP literal' }
+    elseif ($Origin) { Join-Resolution $Origin.CNAMEChain $Origin.IPv4 $Origin.IPv6 $Origin.DnsStatus }
+    $patterns = @($rt.properties.patternsToMatch) -join ','
+
+    $hops = @()
+    $hops += if ($Domain) { "$($Domain.HostName) [$domainRes] (AFD: $($Domain.PointedAtAFD))" } else { '(no domain)' }
+    $hops += if ($RoutePair) { "$($RoutePair.Endpoint.name)/$($rt.name) $patterns" } else { '(no route)' }
+    if ($OriginGroupName) {
+        $hops += if ($Origin) { "$OriginGroupName/$($Origin.Origin)" } else { "$OriginGroupName (no origins)" }
+    }
+    if ($Origin) {
+        $hops += "$($Origin.HostName) [$originRes]"
+        $hops += $Origin.Exposure
+    }
+
+    [PSCustomObject]@{
+        Profile            = $ProfileName
+        Path               = $hops -join ' => '
+        Domain             = $Domain.HostName
+        DomainType         = $Domain.Type
+        DomainResolvesTo   = $domainRes
+        PointedAtAFD       = $Domain.PointedAtAFD
+        Endpoint           = $RoutePair.Endpoint.properties.hostName
+        Route              = $rt.name
+        RoutePatterns      = $patterns
+        RouteEnabled       = $rt.properties.enabledState
+        ForwardingProtocol = $rt.properties.forwardingProtocol
+        OriginGroup        = $OriginGroupName
+        Origin             = $Origin.Origin
+        OriginHost         = $Origin.HostName
+        OriginHostHeader   = $Origin.OriginHostHeader
+        OriginEnabled      = $Origin.Enabled
+        PrivateLink        = $Origin.PrivateLink
+        OriginResolvesTo   = $originRes
+        PortsTested        = $Origin.PortsTested
+        OpenPorts          = $Origin.OpenPorts
+        HttpProbe          = $Origin.HttpProbe
+        Exposure           = $Origin.Exposure
+        Notes              = (@($Domain.Notes, $Origin.Notes) | Where-Object { $_ }) -join '; '
+    }
+}
+
 function Get-RouteForwardSchemes {
     param ($Route)
 
@@ -455,6 +516,7 @@ if (-not $profiles) {
 
 $domainResults = [System.Collections.Generic.List[object]]::new()
 $originResults = [System.Collections.Generic.List[object]]::new()
+$pathResults = [System.Collections.Generic.List[object]]::new()
 
 foreach ($afd in $profiles) {
     $profileRg = Get-ResourceGroupFromId $afd.id
@@ -464,6 +526,8 @@ foreach ($afd in $profiles) {
     $customDomains = Invoke-ArmGet "$($afd.id)/customDomains"
     $originGroups = Invoke-ArmGet "$($afd.id)/originGroups"
 
+    $domainPairs = [System.Collections.Generic.List[object]]::new()
+    $originsByGroup = @{}
     $routes = [System.Collections.Generic.List[object]]::new()
     foreach ($ep in $endpoints) {
         foreach ($rt in (Invoke-ArmGet "$($ep.id)/routes")) {
@@ -535,7 +599,7 @@ foreach ($afd in $profiles) {
             $detail = (@($detail, 'Domain is not associated with any route') | Where-Object { $_ }) -join '; '
         }
 
-        $domainResults.Add([PSCustomObject]@{
+        $dr = [PSCustomObject]@{
                 Profile         = $afd.name
                 Type            = $d.Type
                 Name            = $d.Name
@@ -550,7 +614,9 @@ foreach ($afd in $profiles) {
                 IPv6            = $dns.IPv6 -join ', '
                 PointedAtAFD    = $pointed
                 Notes           = $detail
-            })
+            }
+        $domainResults.Add($dr)
+        $domainPairs.Add([PSCustomObject]@{ Target = $d; Result = $dr })
     }
 
     #endregion
@@ -650,7 +716,7 @@ foreach ($afd in $profiles) {
                 $notes.Add('Private Link origin is also reachable on its public endpoint; consider disabling public network access')
             }
 
-            $originResults.Add([PSCustomObject]@{
+            $or = [PSCustomObject]@{
                     Profile          = $afd.name
                     OriginGroup      = $og.name
                     Origin           = $origin.name
@@ -669,7 +735,44 @@ foreach ($afd in $profiles) {
                     HttpProbe        = (@($probes | ForEach-Object { Format-Probe $_ }) -join '; ')
                     Exposure         = $exposure
                     Notes            = $notes -join '; '
-                })
+                }
+            $originResults.Add($or)
+            $ogKey = $og.id.ToLowerInvariant()
+            if (-not $originsByGroup.ContainsKey($ogKey)) { $originsByGroup[$ogKey] = [System.Collections.Generic.List[object]]::new() }
+            $originsByGroup[$ogKey].Add($or)
+        }
+    }
+
+    #endregion
+
+    #region Paths
+
+    foreach ($pair in $domainPairs) {
+        $d = $pair.Target
+        if (-not $d.Routes) {
+            # Endpoint default hostnames with no linked route carry no traffic; skip them
+            if ($d.Type -eq 'CustomDomain') { $pathResults.Add((New-PathRow $afd.name $pair.Result $null $null $null)) }
+            continue
+        }
+        foreach ($rp in $d.Routes) {
+            $ogKey = "$($rp.Route.properties.originGroup.id)".ToLowerInvariant()
+            $og = $originGroups | Where-Object { $_.id.ToLowerInvariant() -eq $ogKey } | Select-Object -First 1
+            $ogName = if ($og) { $og.name } else { ($ogKey -split '/')[-1] }
+            if ($originsByGroup.ContainsKey($ogKey)) {
+                foreach ($or in $originsByGroup[$ogKey]) { $pathResults.Add((New-PathRow $afd.name $pair.Result $rp $ogName $or)) }
+            }
+            else {
+                $pathResults.Add((New-PathRow $afd.name $pair.Result $rp $ogName $null))
+            }
+        }
+    }
+
+    # Origin groups no route uses: still reachable from the internet, so still worth reporting
+    foreach ($og in $originGroups) {
+        $ogKey = $og.id.ToLowerInvariant()
+        if ($routes | Where-Object { "$($_.Route.properties.originGroup.id)".ToLowerInvariant() -eq $ogKey }) { continue }
+        if ($originsByGroup.ContainsKey($ogKey)) {
+            foreach ($or in $originsByGroup[$ogKey]) { $pathResults.Add((New-PathRow $afd.name $null $null $og.name $or)) }
         }
     }
 
@@ -680,23 +783,37 @@ foreach ($afd in $profiles) {
 
 #region Output
 
-Write-Host "`nDomains" -ForegroundColor Cyan
-$domainResults | Format-Table Profile, Type, HostName, PointedAtAFD, DnsStatus, CNAMEChain, IPv4 -AutoSize -Wrap | Out-Host
-
-Write-Host 'Origins' -ForegroundColor Cyan
-$originResults | Format-Table Profile, OriginGroup, HostName, PortsTested, OpenPorts, Exposure -AutoSize -Wrap | Out-Host
+Write-Host "`nPaths" -ForegroundColor Cyan
+foreach ($row in ($pathResults | Sort-Object Profile, Domain, Route)) {
+    $color = switch -Regex ($row.Exposure) {
+        '^EXPOSED' { 'Red' }
+        '^Reachable' { 'Yellow' }
+        '^(Not exposed|Not reachable|Likely not)' { 'Green' }
+        default { 'Gray' }
+    }
+    $title = if ($row.Domain) { "$($row.Domain)  (AFD: $($row.PointedAtAFD))" } else { '(no domain)' }
+    Write-Host "`n[$($row.Profile)] $title" -ForegroundColor White
+    if ($row.Domain) { Write-Host "  DNS     $($row.DomainResolvesTo)" }
+    Write-Host ("  Route   " + $(if ($row.Route) { "$($row.Endpoint) / $($row.Route) $($row.RoutePatterns) [$($row.ForwardingProtocol)]" } else { '(no route)' }))
+    if ($row.OriginGroup) {
+        Write-Host ("  Origin  $($row.OriginGroup) / " + $(if ($row.Origin) { "$($row.Origin)  $($row.OriginHost) -> $($row.OriginResolvesTo)" } else { '(no origins)' }))
+    }
+    if ($row.PortsTested) { Write-Host "  Ports   $($row.PortsTested)$(if ($row.OpenPorts) { "  open: $($row.OpenPorts)" })" }
+    if ($row.HttpProbe) { Write-Host "  Probe   $($row.HttpProbe)" }
+    if ($row.Exposure) { Write-Host "  Result  $($row.Exposure)" -ForegroundColor $color }
+    if ($row.Notes) { Write-Host "  Notes   $($row.Notes)" -ForegroundColor DarkGray }
+}
 
 if ($OutputDirectory) {
     if (-not (Test-Path $OutputDirectory)) { New-Item -ItemType Directory -Path $OutputDirectory | Out-Null }
-    $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
-    $domainCsv = Join-Path $OutputDirectory "AFD-Domains-$stamp.csv"
-    $originCsv = Join-Path $OutputDirectory "AFD-Origins-$stamp.csv"
-    $domainResults | Export-Csv -Path $domainCsv -NoTypeInformation
-    $originResults | Export-Csv -Path $originCsv -NoTypeInformation
-    Write-Host "Exported:`n  $domainCsv`n  $originCsv" -ForegroundColor Green
+    $pathCsv = Join-Path $OutputDirectory "AFD-Paths-$(Get-Date -Format 'yyyyMMdd-HHmmss').csv"
+    $pathResults | Export-Csv -Path $pathCsv -NoTypeInformation
+    Write-Host "Exported: $pathCsv" -ForegroundColor Green
 }
 
+# Paths is the joined view; Domains and Origins hold the same data unduplicated for scripting
 [PSCustomObject]@{
+    Paths   = $pathResults
     Domains = $domainResults
     Origins = $originResults
 }
