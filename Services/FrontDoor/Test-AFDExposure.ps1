@@ -81,8 +81,9 @@
     would report false negatives.
 
   .PARAMETER OutputDirectory
-    Writes one Excel workbook per profile to this directory, named AFD-<ProfileName>-<timestamp>.xlsx, with three
-    sheets: Paths (one row per domain-to-origin path), Domains and Origins. Requires the ImportExcel module, which is
+    Writes one Excel workbook per profile to this directory, named AFD-<ProfileName>-<timestamp>.xlsx, with four
+    sheets: Summary (run details, exposure and domain counts, exposed origins), Paths (one row per
+    domain-to-origin path), Domains and Origins. Requires the ImportExcel module, which is
     checked before the scan starts.
 
   .EXAMPLE
@@ -374,6 +375,65 @@ function Invoke-RawHttpProbe {
         $client.Dispose()
     }
     return [PSCustomObject]$res
+}
+
+function Get-ExposureCategory {
+    param ([string]$Exposure)
+
+    switch -Regex ($Exposure) {
+        '^$' { 'No origin' }
+        '^EXPOSED' { 'Exposed' }
+        '^Reachable' { 'Reachable' }
+        '^(Not exposed|Not reachable|Likely not)' { 'Not reachable' }
+        default { 'Unknown / not tested' }
+    }
+}
+
+function Get-ExposureSummary {
+    # Builds the Summary sheet tables for one profile. Origins are counted once each; Paths counts every
+    # domain-to-origin path, so an exposed origin behind three domains is 1 origin and 3 paths.
+    param ($AfdProfile, $Paths, $Domains, $Origins, $RunInfo)
+
+    $order = 'Exposed', 'Reachable', 'Unknown / not tested', 'Not reachable', 'No origin'
+
+    $runRows = foreach ($k in $RunInfo.Keys) { [PSCustomObject]@{ Item = $k; Value = "$($RunInfo[$k])" } }
+    $runRows = @([PSCustomObject]@{ Item = 'Profile'; Value = "$($AfdProfile.name) [$($AfdProfile.sku.name)]" }) + @($runRows)
+
+    $exposureRows = foreach ($cat in $order) {
+        $catOrigins = @($Origins | Where-Object { (Get-ExposureCategory $_.Exposure) -eq $cat })
+        $catPaths = @($Paths | Where-Object { (Get-ExposureCategory $_.Exposure) -eq $cat })
+        if (-not $catOrigins -and -not $catPaths -and $cat -ne 'Exposed') { continue }   # always show Exposed, even at 0
+        $detail = @($catOrigins.Exposure) + @($catPaths.Exposure) | Where-Object { $_ } | Sort-Object -Unique
+        [PSCustomObject]@{
+            Category = $cat
+            Origins  = $catOrigins.Count
+            Paths    = $catPaths.Count
+            Detail   = $(if ($cat -eq 'No origin') { 'Custom domain with no route, or route to an empty origin group' } else { $detail -join '; ' })
+        }
+    }
+    $exposureRows = @($exposureRows) + [PSCustomObject]@{
+        Category = 'Total'; Origins = @($Origins).Count; Paths = @($Paths).Count; Detail = $null
+    }
+
+    $customDomains = @($Domains | Where-Object Type -eq 'CustomDomain')
+    $domainRows = @($customDomains | Group-Object PointedAtAFD | Sort-Object Count -Descending | ForEach-Object {
+            [PSCustomObject]@{ PointedAtAFD = $_.Name; Domains = $_.Count }
+        }) + [PSCustomObject]@{ PointedAtAFD = 'Total'; Domains = $customDomains.Count }
+
+    $exposed = @($Origins | Where-Object { (Get-ExposureCategory $_.Exposure) -eq 'Exposed' } | ForEach-Object {
+            $o = $_
+            $viaDomains = @($Paths | Where-Object { $_.OriginHost -eq $o.HostName -and $_.Origin -eq $o.Origin -and $_.Domain } |
+                    ForEach-Object Domain | Sort-Object -Unique)
+            [PSCustomObject]@{
+                OriginGroup = $o.OriginGroup
+                Origin      = $o.Origin
+                HostName    = $o.HostName
+                OpenPorts   = $o.OpenPorts
+                Domains     = $(if ($viaDomains) { $viaDomains -join ', ' } else { '(none: origin group not used by any route)' })
+            }
+        })
+
+    [PSCustomObject]@{ RunInfo = $runRows; Exposure = @($exposureRows); Domains = $domainRows; ExposedOrigins = $exposed }
 }
 
 function Format-Probe {
@@ -794,10 +854,10 @@ foreach ($afd in $profiles) {
 
 Write-Host "`nPaths" -ForegroundColor Cyan
 foreach ($row in ($pathResults | Sort-Object Profile, Domain, Route)) {
-    $color = switch -Regex ($row.Exposure) {
-        '^EXPOSED' { 'Red' }
-        '^Reachable' { 'Yellow' }
-        '^(Not exposed|Not reachable|Likely not)' { 'Green' }
+    $color = switch (Get-ExposureCategory $row.Exposure) {
+        'Exposed' { 'Red' }
+        'Reachable' { 'Yellow' }
+        'Not reachable' { 'Green' }
         default { 'Gray' }
     }
     $title = if ($row.Domain) { "$($row.Domain)  (AFD: $($row.PointedAtAFD))" } else { '(no domain)' }
@@ -816,6 +876,18 @@ foreach ($row in ($pathResults | Sort-Object Profile, Domain, Route)) {
 if ($OutputDirectory) {
     if (-not (Test-Path $OutputDirectory)) { New-Item -ItemType Directory -Path $OutputDirectory | Out-Null }
     $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+
+    $spoofed = @($script:SpoofedPorts.Keys | Where-Object { $script:SpoofedPorts[$_] } | Sort-Object)
+    $runInfo = [ordered]@{
+        Subscription      = "$($context.Subscription.Name) ($SubscriptionId)"
+        RunAt             = Get-Date -Format 'yyyy-MM-dd HH:mm:ss zzz'
+        RunFrom           = [System.Net.Dns]::GetHostName()
+        DnsSource         = (@($domainResults.DnsSource) + @($originResults.DnsSource) | Where-Object { $_ -and $_ -ne 'n/a' } | Sort-Object -Unique) -join ', '
+        DirectEgress      = $(if ($directEgress) { 'Yes' } else { 'No (origin results are Unknown)' })
+        TlsInspection     = $(if ($script:TlsInterceptIssuer) { "Detected: $script:TlsInterceptIssuer" } else { 'Not detected' })
+        TcpSpoofedPorts   = $(if ($spoofed) { $spoofed -join ', ' } else { 'None' })
+        HttpProbe         = $(if ($SkipHttpProbe) { 'Skipped' } else { 'On' })
+    }
     $invalid = [regex]::Escape(-join [System.IO.Path]::GetInvalidFileNameChars())
 
     foreach ($afdName in ($profiles.name | Sort-Object -Unique)) {
@@ -826,6 +898,41 @@ if ($OutputDirectory) {
             Paths   = @($pathResults | Where-Object Profile -eq $afdName | Sort-Object Domain, Route)
             Domains = @($domainResults | Where-Object Profile -eq $afdName)
             Origins = @($originResults | Where-Object Profile -eq $afdName)
+        }
+
+        # Summary sheet first: stacked tables, each with its own table name
+        $summary = Get-ExposureSummary -AfdProfile ($profiles | Where-Object name -eq $afdName | Select-Object -First 1) `
+            -Paths $sheets.Paths -Domains $sheets.Domains -Origins $sheets.Origins -RunInfo $runInfo
+        $summaryRow = 1
+        foreach ($block in @(
+                @{ Name = 'RunInfo'; Rows = $summary.RunInfo; Title = 'Run' },
+                @{ Name = 'ExposureCounts'; Rows = $summary.Exposure; Title = 'Origin exposure' },
+                @{ Name = 'DomainCounts'; Rows = $summary.Domains; Title = 'Custom domains pointed at Front Door' },
+                @{ Name = 'ExposedOrigins'; Rows = $summary.ExposedOrigins; Title = 'Exposed origins' })) {
+            if (-not $block.Rows) { continue }
+            $params = @{
+                Path          = $xlsx
+                WorksheetName = 'Summary'
+                StartRow      = $summaryRow + 1
+                TableName     = $block.Name
+                TableStyle    = 'Light9'
+                AutoSize      = $true
+            }
+            if ($block.Name -eq 'ExposureCounts') {
+                $range = 'A{0}:A{1}' -f ($summaryRow + 2), ($summaryRow + 1 + $block.Rows.Count)
+                $params.ConditionalText = @(
+                    New-ConditionalText -Range $range -ConditionalType BeginsWith -Text 'Exposed' -BackgroundColor LightPink -ConditionalTextColor DarkRed
+                    New-ConditionalText -Range $range -ConditionalType BeginsWith -Text 'Reachable' -BackgroundColor LightYellow -ConditionalTextColor DarkGoldenrod
+                    New-ConditionalText -Range $range -ConditionalType BeginsWith -Text 'Not reachable' -BackgroundColor LightGreen -ConditionalTextColor DarkGreen
+                )
+            }
+            $pkg = $block.Rows | Export-Excel @params -PassThru
+            $ws = $pkg.Workbook.Worksheets['Summary']
+            $ws.Cells[$summaryRow, 1].Value = $block.Title
+            $ws.Cells[$summaryRow, 1].Style.Font.Bold = $true
+            $ws.Cells[$summaryRow, 1].Style.Font.Size = 12
+            Close-ExcelPackage $pkg
+            $summaryRow += $block.Rows.Count + 4
         }
 
         foreach ($sheet in $sheets.Keys) {
