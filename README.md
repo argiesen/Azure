@@ -53,18 +53,18 @@ Read-only scripts that export network configuration across all subscriptions. Ou
 
 ### ADSync
 
-These scripts prepare a tenant with cloud-only accounts for directory synchronization. They export Entra ID users and groups, match them to on-premises AD objects (creating or updating AD objects where needed), and set the Entra ID `ImmutableId` so Entra Connect hard-matches instead of creating duplicates.
+[Invoke-HybridID.ps1](Services/ADSync/Invoke-HybridID.ps1) prepares a tenant with cloud-only accounts for Microsoft Entra Connect sync. It exports Entra ID users and groups through Microsoft Graph, matches them to on-premises AD objects (creating AD objects where none match), and sets the Entra ID `onPremisesImmutableId` so users hard match instead of being duplicated. It changes both AD and Entra ID.
 
-| Script | Changes resources | Description |
-|---|---|---|
-| [Invoke-HybridID.ps1](Services/ADSync/Invoke-HybridID.ps1) | Yes | Four-step workflow: export Entra ID objects, match to AD, update AD, update Entra ID. Run each step with `-Step1` through `-Step4` |
-| [Invoke-AzureADMatch.ps1](Services/ADSync/Invoke-AzureADMatch.ps1) | Yes | Earlier version of the matching workflow |
-| [Invoke-AzureADCreate.ps1](Services/ADSync/Invoke-AzureADCreate.ps1) | Yes | Creates or updates AD objects from the exported CSVs |
-| [AzureADSyncUsers.ps1](Services/ADSync/AzureADSyncUsers.ps1), [AzureADSyncGroups.ps1](Services/ADSync/AzureADSyncGroups.ps1) | Yes | Step-by-step versions of the user and group process |
+| Step | Switch | Runs against | Description |
+|---|---|---|---|
+| 1 | `-Step1` | Microsoft Graph, Exchange Online | Exports enabled, cloud-only member users and non-Microsoft 365 groups to CSV |
+| 2 | `-Step2` | Active Directory | Matches users by UPN, mail, then display name, and groups by mail, then display name |
+| 3 | `-Step3` | Active Directory | Creates unmatched users and groups. With `-UpdateADObjects $true`, also updates matched objects |
+| 4 | `-Step4` | Microsoft Graph | Writes the ImmutableId to each matched or created user |
 
-The CSV files in the folder are samples from a Microsoft demo tenant showing the export format.
+Each step reads and writes the same CSV files, so steps 1 and 4 can run on an admin workstation and steps 2 and 3 on a domain-joined server. Review the CSVs between steps. The script's help lists the required modules and permissions. The CSV files in the folder are samples from a Microsoft demo tenant showing the export format.
 
-These scripts use the AzureAD PowerShell module, which Microsoft has retired. They need to be ported to Microsoft Graph PowerShell before use in current tenants.
+Only users are hard matched. Entra Connect soft matches mail-enabled groups by SMTP address; non-mail-enabled security groups cannot be matched.
 
 ## Root scripts
 
